@@ -1,14 +1,14 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import VideoGenSidebar from '../components/video-gen/VideoGenSidebar';
-import VideoGenDashboard, { isServerSyncCompleted } from '../components/video-gen/VideoGenDashboard';
+import VideoGenDashboard from '../components/video-gen/VideoGenDashboard';
 import StageScript from '../components/video-gen/StageScript';
 import StageAssets from '../components/video-gen/StageAssets';
 import StageDirector from '../components/video-gen/StageDirector';
 import StageExport from '../components/video-gen/StageExport';
-import type { VideoGenProject } from '../types/videogen';
-import { inferVideoType } from '../types/videogen';
-import { saveProjectToDB, loadProjectFromDB } from '../services/videogenService';
+import type { VideoGenProject, VideoProjectSaveStatus } from '../types/videogen';
+import { latestProjectHistory, normalizeVideoProject, parseVideoProject, selectProjectVersion } from '../services/videoProjectSync';
+import { saveProjectToDB, cacheProjectToDB, loadProjectFromDB } from '../services/videogenService';
 import { chatApi } from '../services/chatApi';
 import { api } from '../services/api';
 import { toast } from '../utils/toast';
@@ -152,22 +152,21 @@ const InvitationOnlyOverlay: React.FC<{ onApply: (formData: any) => void; isSubm
 const VideoGenPage: React.FC = () => {
   const navigate = useNavigate();
   const [project, setProject] = useState<VideoGenProject | null>(null);
-  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'unsaved'>('saved');
+  const [saveStatus, setSaveStatus] = useState<VideoProjectSaveStatus>('saved');
   const [savingProject, setSavingProject] = useState(false);
   const [hasAccess, setHasAccess] = useState<boolean | null>(null); // null: loading, true: has access, false: no access
   const [isSubmittingApplication, setIsSubmittingApplication] = useState(false);
 
-  // 标记项目是否已完全加载，防止初始化时触发自动保存覆盖服务端数据
-  const isProjectLoadedRef = useRef(false);
-  // 记录初始项目ID，用于检测是否是同一个项目的更新
-  const initialProjectIdRef = useRef<string | null>(null);
-  // 记录最新的项目状态，解决退出保存时的闭包问题
   const projectRef = useRef<VideoGenProject | null>(null);
+  const openRequestRef = useRef(0);
+  const mountedRef = useRef(true);
+  const pendingLocalRef = useRef(false);
+  const saveStatusRef = useRef(saveStatus);
 
-  // 同步项目到 ref
   useEffect(() => {
     projectRef.current = project;
-  }, [project]);
+    saveStatusRef.current = saveStatus;
+  }, [project, saveStatus]);
 
   // 检查登录状态
   useEffect(() => {
@@ -182,170 +181,176 @@ const VideoGenPage: React.FC = () => {
     setHasAccess(true);
   }, [navigate]);
 
-  // 自动保存 - 只有在项目完全加载后才触发
+  const persistProject = useCallback(async (snapshot: VideoGenProject) => {
+    const isCurrent = () => mountedRef.current && projectRef.current === snapshot;
+    if (isCurrent()) setSaveStatus('saving');
+    try {
+      const result = await saveProjectToDB(snapshot);
+      if (isCurrent()) {
+        pendingLocalRef.current = false;
+        setSaveStatus(result.synced ? 'saved' : 'local');
+      }
+      return result;
+    } catch (error) {
+      if (isCurrent()) setSaveStatus('error');
+      throw error;
+    }
+  }, []);
+
   useEffect(() => {
     if (!project) return;
-
-    // 如果项目还未标记为已加载，跳过自动保存
-    if (!isProjectLoadedRef.current) {
-      console.log('⏳ 项目初始化中，跳过自动保存');
-      return;
-    }
-
+    projectRef.current = project;
+    pendingLocalRef.current = true;
     setSaveStatus('unsaved');
-    const timer = setTimeout(async () => {
-      setSaveStatus('saving');
-      try {
-        // 检查服务端同步是否完成，未完成时只保存到本地，不同步到服务端
-        const skipServerSync = !isServerSyncCompleted();
-        if (skipServerSync) {
-          console.log('⏳ 服务端数据尚未同步完成，仅保存到本地');
-        }
-        await saveProjectToDB(project, skipServerSync);
-        setSaveStatus('saved');
-      } catch (e) {
-        console.error("Auto-save failed", e);
-      }
+    // Commit locally on every edit; only network synchronization is debounced.
+    void cacheProjectToDB(project).then(() => {
+      if (projectRef.current !== project) return;
+      pendingLocalRef.current = false;
+      setSaveStatus(status => status === 'unsaved' ? 'local' : status);
+    }).catch(error => {
+      if (projectRef.current === project) setSaveStatus('error');
+      console.error('项目本地保存失败:', error);
+    });
+    const timer = setTimeout(() => {
+      void persistProject(project).catch(error => console.error('项目自动保存失败:', error));
     }, 1000);
-
     return () => clearTimeout(timer);
-  }, [project]);
+  }, [project, persistProject]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const flush = () => {
+      if (projectRef.current) void persistProject(projectRef.current).catch(error => console.error('保存项目失败:', error));
+    };
+    const onVisibilityChange = () => { if (document.visibilityState === 'hidden') flush(); };
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (projectRef.current && (pendingLocalRef.current || saveStatusRef.current === 'error')) {
+        event.preventDefault();
+        event.returnValue = '';
+      }
+    };
+    window.addEventListener('online', flush);
+    window.addEventListener('pagehide', flush);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      mountedRef.current = false;
+      openRequestRef.current += 1;
+      window.removeEventListener('online', flush);
+      window.removeEventListener('pagehide', flush);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      flush();
+    };
+  }, [persistProject]);
 
   const updateProject = (updates: Partial<VideoGenProject> | ((prev: VideoGenProject | null) => VideoGenProject | null)) => {
-    if (!project) return;
-    if (typeof updates === 'function') {
-      setProject(updates);
-    } else {
-      setProject(prev => prev ? ({ ...prev, ...updates }) : null);
-    }
+    const projectId = project?.id;
+    setProject(previous => {
+      if (!previous || previous.id !== projectId) return previous;
+      const next = typeof updates === 'function' ? updates(previous) : { ...previous, ...updates };
+      if (!next || next === previous) return previous;
+      return { ...next, id: previous.id, lastModified: Math.max(Date.now(), previous.lastModified + 1) };
+    });
   };
 
-  const setStage = (stage: 'script' | 'assets' | 'director' | 'export') => {
-    updateProject({ stage });
-  };
+  const setStage = (stage: 'script' | 'assets' | 'director' | 'export') => updateProject({ stage });
 
-  const handleOpenProject = async (proj: VideoGenProject) => {
-    // 重置加载标记
-    isProjectLoadedRef.current = false;
-    initialProjectIdRef.current = proj.id;
-
-    // 从本地 DB 补全可能被服务端同步丢失的字段（如 videoType），本地优先
+  const handleOpenProject = async (selected: VideoGenProject, contentAvailable = true) => {
+    const request = ++openRequestRef.current;
+    let loaded: Partial<VideoGenProject> = selected;
+    let hasSnapshot = contentAvailable;
     try {
-      const localFull = await loadProjectFromDB(proj.id);
-      proj = {
-        ...proj,
-        videoType: localFull.videoType || proj.videoType,
-        storyboardAnalysis: localFull.storyboardAnalysis || proj.storyboardAnalysis,
-        imageStyle: localFull.imageStyle || proj.imageStyle,
-        imageModel: localFull.imageModel || proj.imageModel,
-        videoModel: localFull.videoModel || proj.videoModel,
-        textModel: localFull.textModel || proj.textModel,
-        videoRatio: localFull.videoRatio || proj.videoRatio,
-        seed: localFull.seed ?? proj.seed,
-      };
-    } catch {
-      // 本地无缓存，使用传入的项目数据
+      const local = await loadProjectFromDB(selected.id);
+      loaded = selectProjectVersion(loaded, local);
+      hasSnapshot = true;
+    } catch (error) {
+      console.warn('未能读取项目本地缓存:', error);
     }
-
-    // 根据分镜特征推断故事板模式并补写
-    const inferredVideoType = inferVideoType(proj);
-    if (!proj.videoType && inferredVideoType) {
-      proj = { ...proj, videoType: inferredVideoType };
-      await saveProjectToDB(proj, true).catch(() => {});
+    // Content history also covers backends whose list rows contain only the initial snapshot.
+    if (selected.sessionId) {
+      try {
+        const response = await chatApi.getSessionContentHistory(selected.sessionId);
+        if (response.code === 200 && Array.isArray(response.data)) {
+          const latest = latestProjectHistory(response.data);
+          if (latest) {
+            loaded = hasSnapshot ? selectProjectVersion(latest, loaded) : latest;
+            hasSnapshot = true;
+          }
+        }
+      } catch (error) {
+        console.warn('读取项目云端版本失败，使用本地版本:', error);
+      }
     }
-
-    // 确保项目有 sessionId（兼容旧项目）
-    if (!proj.sessionId || proj.sessionId.startsWith('temp_session_') || proj.sessionId === 'undefined' || proj.sessionId === 'null') {
+    if (request !== openRequestRef.current) return;
+    if (!hasSnapshot) {
+      toast.error('项目正文尚未加载成功，请稍后重试');
+      return;
+    }
+    let opened = normalizeVideoProject({ ...loaded, id: selected.id, sessionId: selected.sessionId || loaded.sessionId });
+    if (!opened.sessionId || opened.sessionId.startsWith('temp_session_') || ['undefined', 'null'].includes(opened.sessionId)) {
       const userId = localStorage.getItem('userId');
       if (userId) {
         try {
-          const sessionResponse = await chatApi.createSession({
-            userId: userId,
-            sessionContent: JSON.stringify(proj),
-            sessionTitle: proj.title || '未命名项目',
-            remark: 'MCP-X Video Studio Project (Restored)',
-            appId: 'mcpx-video-studio'
+          const response = await chatApi.createSession({
+            userId, sessionContent: JSON.stringify(opened), sessionTitle: opened.title,
+            remark: 'MCP-X Video Studio Project (Restored)', appId: 'mcpx-video-studio',
           });
-
-          if (sessionResponse.code === 200 && sessionResponse.data) {
-            const idValue = typeof sessionResponse.data === 'string' 
-              ? sessionResponse.data 
-              : (sessionResponse.data.id || sessionResponse.data.sessionId);
-              
-            if (idValue) {
-              proj.sessionId = String(idValue);
-              console.log('✅ 为项目创建/修复 session 成功:', proj.sessionId);
-              // 立即保存到本地数据库，防止 sessionId 丢失导致列表重复
-              await saveProjectToDB(proj, true);
-            } else {
-              console.warn('⚠️ 为项目创建 session 响应中没有识别到 id 或 sessionId', sessionResponse.data);
-            }
-          }
+          const value = typeof response.data === 'string' ? response.data : response.data?.id || response.data?.sessionId;
+          if (response.code === 200 && value) opened = { ...opened, sessionId: String(value) };
         } catch (error) {
-          console.error('❌ 为项目创建 session 失败:', error);
+          console.warn('修复项目会话失败:', error);
         }
       }
     }
-
-    setProject(proj);
-
-    // 延迟标记项目已加载，确保初始状态设置完成后再允许自动保存
-    setTimeout(() => {
-      if (initialProjectIdRef.current === proj.id) {
-        isProjectLoadedRef.current = true;
-        console.log('✅ 项目已加载完成，启用自动保存');
-      }
-    }, 500);
+    if (request !== openRequestRef.current) return;
+    projectRef.current = opened;
+    setProject(opened);
   };
 
   const handleExitProject = async () => {
-    if (projectRef.current && isProjectLoadedRef.current) {
+    if (savingProject) return;
+    const snapshot = projectRef.current;
+    if (snapshot) {
       setSavingProject(true);
       try {
-        // 退出时立即保存，不依赖自动保存 debounce
-        const toSave = projectRef.current;
-        const skipServerSync = !isServerSyncCompleted();
-        if (skipServerSync) {
-          console.log('⏳ 服务端数据尚未同步完成，退出时仅保存到本地');
-        }
-        await saveProjectToDB(toSave, skipServerSync);
+        const result = await persistProject(snapshot);
+        if (!result.synced) toast.warning('项目已保存到本机，云端尚未同步');
       } catch (error) {
         console.error('保存项目失败:', error);
+        toast.error('项目保存失败，请保留当前页面后重试');
+        return;
       } finally {
         setSavingProject(false);
       }
     }
-    // 重置标记
-    isProjectLoadedRef.current = false;
-    initialProjectIdRef.current = null;
+    openRequestRef.current += 1;
     projectRef.current = null;
+    pendingLocalRef.current = false;
     setProject(null);
   };
 
   const handleLoadHistory = async (content: string) => {
+    const current = projectRef.current;
+    if (!current) return;
+    const history = parseVideoProject(content);
+    if (!history) {
+      toast.error('恢复历史版本失败：数据格式错误');
+      return;
+    }
+    const restored = normalizeVideoProject({
+      ...history, id: current.id, sessionId: current.sessionId,
+      lastModified: Math.max(Date.now(), current.lastModified + 1),
+    });
+    projectRef.current = restored;
+    setProject(restored);
     try {
-      if (!content) return;
-
-      const historyProject = JSON.parse(content) as VideoGenProject;
-
-      // 保持当前的 sessionId，防止覆盖丢失关联
-      if (project?.sessionId) {
-        historyProject.sessionId = project.sessionId;
-      }
-
-      setProject(historyProject);
-
-      // 立即保存一次到本地数据库
-      await saveProjectToDB(historyProject);
-
-      // 稍微延迟后刷新一下自动保存状态
-      isProjectLoadedRef.current = true;
-      initialProjectIdRef.current = historyProject.id;
-
-      toast.success('已成功恢复到历史版本');
+      const result = await persistProject(restored);
+      if (result.synced) toast.success('已恢复历史版本并同步');
+      else toast.warning('历史版本已恢复到本机，云端尚未同步');
     } catch (error) {
-      console.error('恢复历史版本失败:', error);
-      toast.error('恢复历史版本失败: 数据格式错误');
+      console.error('恢复历史版本保存失败:', error);
+      toast.error('历史版本已打开，但保存失败，请保留当前页面');
     }
   };
 

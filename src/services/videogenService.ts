@@ -5,16 +5,19 @@ import config from '../config';
 import type { ScriptData, Shot, Character, Scene, VideoGenProject } from '../types/videogen';
 import { buildStoryboardShotListPrompt, buildStoryboardScriptParsePrompt } from './storyboardAgentService';
 import axios from 'axios';
+import { projectTimestamp } from './videoProjectSync';
 
 // IndexedDB 存储服务
 const DB_NAME = 'McpxVideoStudioDB';
-const DB_VERSION = 2; // 升级版本以添加新的 store
 const STORE_NAME = 'projects';
 const ASSET_LIBRARY_STORE = 'assetLibrary'; // 备选资源库
 
-const openDB = (): Promise<IDBDatabase> => {
+let databasePromise: Promise<IDBDatabase> | undefined;
+
+const openDatabase = (version?: number): Promise<IDBDatabase> => {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
+    const request = version ? indexedDB.open(DB_NAME, version) : indexedDB.open(DB_NAME);
+    let blocked = false;
 
     request.onerror = () => {
       console.error('IndexedDB 打开失败:', request.error);
@@ -23,25 +26,24 @@ const openDB = (): Promise<IDBDatabase> => {
 
     request.onsuccess = () => {
       const db = request.result;
-
-      // 验证所需的 object stores 是否存在
-      if (!db.objectStoreNames.contains(STORE_NAME) || !db.objectStoreNames.contains(ASSET_LIBRARY_STORE)) {
-        console.warn('数据库结构不完整，尝试重新创建...');
+      if (blocked) {
         db.close();
-
-        // 删除旧数据库并重新创建
-        const deleteRequest = indexedDB.deleteDatabase(DB_NAME);
-        deleteRequest.onsuccess = () => {
-          console.log('旧数据库已删除，重新打开...');
-          // 递归调用重新打开
-          openDB().then(resolve).catch(reject);
-        };
-        deleteRequest.onerror = () => {
-          reject(new Error('无法删除旧数据库'));
-        };
         return;
       }
 
+      // 验证所需的 object stores 是否存在
+      if (!db.objectStoreNames.contains(STORE_NAME) || !db.objectStoreNames.contains(ASSET_LIBRARY_STORE)) {
+        // Upgrade only missing stores. Deleting the database would erase saved projects.
+        const nextVersion = db.version + 1;
+        db.close();
+        openDatabase(nextVersion).then(resolve, reject);
+        return;
+      }
+
+      db.onversionchange = () => {
+        db.close();
+        databasePromise = undefined;
+      };
       resolve(db);
     };
 
@@ -65,39 +67,64 @@ const openDB = (): Promise<IDBDatabase> => {
     };
 
     request.onblocked = () => {
+      blocked = true;
       console.warn('数据库升级被阻止，请关闭其他打开的标签页');
       reject(new Error('数据库升级被阻止，请关闭其他打开的标签页'));
     };
   });
 };
 
-export const saveProjectToDB = async (project: VideoGenProject, skipServerSync: boolean = false): Promise<void> => {
-  const db = await openDB();
-  const p = { ...project, lastModified: Date.now() };
+const openDB = (): Promise<IDBDatabase> => {
+  if (!databasePromise) databasePromise = openDatabase().catch(error => {
+    databasePromise = undefined;
+    throw error;
+  });
+  return databasePromise;
+};
 
-  // 保存到 IndexedDB
-  await new Promise<void>((resolve, reject) => {
+// Cache reads and cloud hydration must preserve the edit timestamp and reject stale writes.
+export const cacheProjectToDB = async (project: VideoGenProject): Promise<VideoGenProject> => {
+  const snapshot = structuredClone(project);
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite');
     const store = tx.objectStore(STORE_NAME);
-    const request = store.put(p);
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error);
+    let saved = snapshot;
+    const request = store.get(snapshot.id);
+    request.onsuccess = () => {
+      const existing = request.result as VideoGenProject | undefined;
+      if (existing && projectTimestamp(existing.lastModified) > projectTimestamp(snapshot.lastModified)) saved = existing;
+      else store.put(snapshot);
+    };
+    tx.oncomplete = () => resolve(saved);
+    tx.onabort = () => reject(tx.error || new Error('项目本地保存失败'));
+    tx.onerror = () => reject(tx.error || new Error('项目本地保存失败'));
   });
+};
 
-  // 同时保存到后端 session content（如果有 sessionId 且不是临时的）
-  if (!skipServerSync && project.sessionId && 
-      !project.sessionId.startsWith('temp_session_') && 
-      project.sessionId !== 'undefined' && 
-      project.sessionId !== 'null') {
+export interface ProjectSaveResult { synced: boolean }
+const projectSyncQueue = new Map<string, Promise<ProjectSaveResult>>();
+
+export const saveProjectToDB = async (project: VideoGenProject, skipServerSync = false): Promise<ProjectSaveResult> => {
+  const snapshot = await cacheProjectToDB(project);
+  const sessionId = snapshot.sessionId;
+  if (skipServerSync || !sessionId || sessionId.startsWith('temp_session_') || sessionId === 'undefined' || sessionId === 'null') return { synced: false };
+
+  const previous = projectSyncQueue.get(sessionId) || Promise.resolve({ synced: false });
+  const sync = previous.catch(() => ({ synced: false })).then(async () => {
     try {
-      const projectJson = JSON.stringify(p);
-      await chatApi.updateSessionContent(project.sessionId, projectJson, project.title);
-      console.log('✅ 项目已同步到后端 session:', project.sessionId);
+      const latest = await loadProjectFromDB(snapshot.id);
+      const response = await chatApi.updateSessionContent(sessionId, JSON.stringify(latest), latest.title);
+      if (response?.code !== 200) throw new Error(response?.msg || '项目云端同步失败');
+      return { synced: true };
     } catch (error) {
       console.warn('⚠️ 同步到后端失败，仅保存到本地:', error);
-      // 不抛出错误，本地保存成功即可
+      return { synced: false };
     }
-  }
+  });
+  projectSyncQueue.set(sessionId, sync);
+  try { return await sync; }
+  finally { if (projectSyncQueue.get(sessionId) === sync) projectSyncQueue.delete(sessionId); }
 };
 
 export const loadProjectFromDB = async (id: string): Promise<VideoGenProject> => {
@@ -232,6 +259,8 @@ export const deleteAssetFromLibrary = async (id: number): Promise<void> => {
 
 // 重置数据库（用于调试和修复）
 export const resetDatabase = async (): Promise<void> => {
+  if (databasePromise) (await databasePromise).close();
+  databasePromise = undefined;
   return new Promise((resolve, reject) => {
     const request = indexedDB.deleteDatabase(DB_NAME);
     request.onsuccess = () => {

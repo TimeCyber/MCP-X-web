@@ -2,13 +2,14 @@ import React from 'react';
 import { FileText, Users, Clapperboard, Film, ChevronLeft, Aperture, Crown, CheckCircle, Save, History, RotateCcw, X, Clock, Settings } from 'lucide-react';
 import { chatApi } from '../../services/chatApi';
 import { useNavigate } from 'react-router-dom';
+import type { VideoProjectSaveStatus } from '../../types/videogen';
 
 interface VideoGenSidebarProps {
   currentStage: string;
   setStage: (stage: 'script' | 'assets' | 'director' | 'export') => void;
   onExit: () => void;
   projectName?: string;
-  saveStatus?: 'saved' | 'saving' | 'unsaved';
+  saveStatus?: VideoProjectSaveStatus;
   sessionId?: string;
   onLoadHistory?: (content: string) => void;
 }
@@ -408,10 +409,20 @@ const VideoGenSidebar: React.FC<VideoGenSidebarProps> = ({
                 <div className="w-2 h-2 rounded-full bg-yellow-500" />
                 <span className="text-zinc-500">未保存</span>
               </>
+            ) : saveStatus === 'local' ? (
+              <>
+                <Save className="w-3 h-3 text-amber-500" />
+                <span className="text-amber-500" title="本机副本已保存，联网后将继续同步云端">已保存到本机</span>
+              </>
+            ) : saveStatus === 'error' ? (
+              <>
+                <Save className="w-3 h-3 text-red-500" />
+                <span className="text-red-500">保存失败，请勿关闭</span>
+              </>
             ) : (
               <>
                 <CheckCircle className="w-3 h-3 text-green-500" />
-                <span className="text-zinc-500">已保存</span>
+                <span className="text-zinc-500">已同步到云端</span>
               </>
             )}
           </div>

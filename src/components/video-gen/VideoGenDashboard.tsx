@@ -1,252 +1,73 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Plus, Trash2, Loader2, Folder, ChevronRight, Calendar, AlertTriangle, Upload, ArrowLeft } from 'lucide-react';
-import type { VideoGenProject, Shot } from '../../types/videogen';
-import { inferVideoType } from '../../types/videogen';
-import { createNewProjectState, saveProjectToDB, getAllProjectsMetadata } from '../../services/videogenService';
+import type { VideoGenProject } from '../../types/videogen';
+import { mergeVideoProjectSessions } from '../../services/videoProjectSync';
+import type { VideoProjectListEntry } from '../../services/videoProjectSync';
+import { createNewProjectState, saveProjectToDB, cacheProjectToDB, getAllProjectsMetadata } from '../../services/videogenService';
 import { chatApi } from '../../services/chatApi';
 
 interface Props {
-  onOpenProject: (project: VideoGenProject) => void;
+  onOpenProject: (project: VideoGenProject, contentAvailable?: boolean) => void;
 }
-
-// 全局标志：服务端数据是否已同步完成
-let serverSyncCompleted = false;
-
-// 导出函数供其他组件检查同步状态
-export const isServerSyncCompleted = () => serverSyncCompleted;
 
 const VideoGenDashboard: React.FC<Props> = ({ onOpenProject }) => {
   const navigate = useNavigate();
-  const [projects, setProjects] = useState<VideoGenProject[]>([]);
+  const [projects, setProjects] = useState<VideoProjectListEntry[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false); // 是否正在同步服务端数据
 
-  // 从后端 session 接口加载项目列表
+  const loadVersionRef = useRef(0);
+
   const loadProjects = async () => {
-    // 重置同步状态
-    serverSyncCompleted = false;
+    const version = ++loadVersionRef.current;
+    const isCurrent = () => version === loadVersionRef.current;
     setIsSyncing(true);
-    
     const userId = localStorage.getItem('userId');
     if (!userId) {
-      console.warn('用户未登录');
       setProjects([]);
       setIsLoading(false);
       setIsSyncing(false);
-      serverSyncCompleted = true;
       return;
     }
 
-    // 第一步：立即从 IndexedDB 加载本地缓存并显示
-    let localProjects: VideoGenProject[] = [];
     try {
-      localProjects = await getAllProjectsMetadata();
-      console.log('📦 从 IndexedDB 加载了', localProjects.length, '个本地项目');
-      
-      // 立即显示本地缓存的项目，不等待服务端
-      if (localProjects.length > 0) {
-        localProjects.sort((a, b) => b.lastModified - a.lastModified);
-        setProjects(localProjects);
-        setIsLoading(false); // 本地数据加载完成，立即结束loading状态
-        console.log('✅ 已显示本地缓存项目，后台继续同步服务端数据...');
-      }
-    } catch (error) {
-      console.warn('加载 IndexedDB 失败:', error);
-    }
-    
-    // 如果没有本地缓存，保持loading状态等待服务端
-    if (localProjects.length === 0) {
-      setIsLoading(true);
-    }
-    
-    // 构建本地项目索引，用于快速匹配
-    const localProjectsMap = new Map<string, VideoGenProject>(); // sessionId -> project
-    const localProjectsById = new Map<string, VideoGenProject>(); // id -> project
-    localProjects.forEach(p => {
-      if (p.sessionId) {
-        localProjectsMap.set(String(p.sessionId), p);
-      }
-      if (p.id) {
-        localProjectsById.set(p.id, p);
-      }
-    });
-
-    // 解析时间字符串的辅助函数
-    const parseTimeString = (timeStr: any): number => {
-      if (!timeStr) return Date.now();
-      if (typeof timeStr === 'number') {
-        return timeStr > 1000000000000 ? timeStr : timeStr * 1000;
-      }
-      if (typeof timeStr === 'string') {
-        const cnMatch = timeStr.match(/(\d{4})\/(\d{1,2})\/(\d{1,2})\s+(上午|下午)(\d{1,2}):(\d{2})/);
-        if (cnMatch) {
-          const [, year, month, day, period, hour, minute] = cnMatch;
-          let hourNum = parseInt(hour);
-          if (period === '下午' && hourNum !== 12) hourNum += 12;
-          else if (period === '上午' && hourNum === 12) hourNum = 0;
-          return new Date(parseInt(year), parseInt(month) - 1, parseInt(day), hourNum, parseInt(minute)).getTime();
-        }
-        const date = new Date(timeStr);
-        if (!isNaN(date.getTime())) return date.getTime();
-      }
-      return Date.now();
-    };
-
-    // 将 session 转换为 VideoGenProject，优先使用服务端数据
-    const convertSessionsToProjects = (sessions: any[]): VideoGenProject[] => {
-      const syncedSessionIds = new Set<string>();
-      const syncedProjectIds = new Set<string>();
-      const projectList: VideoGenProject[] = [];
-      
-      sessions.forEach((session: any) => {
-        const sessionId = String(session.id || session.sessionId);
-        
-        // 从服务端 sessionContent 或 content 解析项目数据
-        let serverProjectData: Partial<VideoGenProject> = {};
-        let hasValidServerData = false;
-        const contentStr = session.sessionContent || session.content;
-        if (contentStr && typeof contentStr === 'string') {
-          const trimmed = contentStr.trim();
-          if (trimmed.startsWith('{')) {
-            try {
-              serverProjectData = JSON.parse(trimmed);
-              hasValidServerData = !!(serverProjectData.scriptData || (serverProjectData.shots && serverProjectData.shots.length > 0) || serverProjectData.rawScript);
-            } catch (e) {}
-          }
-        }
-
-        // 尝试通过多种维度在本地查找匹配的项目，确保不产生重复条目
-        const localProject = (serverProjectData.id ? localProjectsById.get(serverProjectData.id) : null) 
-                           || localProjectsMap.get(sessionId);
-        
-        const projectId = serverProjectData.id || localProject?.id || `proj_${sessionId}`;
-        
-        // 如果该项目 ID 已经处理过，直接跳过，防止重复显示
-        if (syncedProjectIds.has(projectId)) {
-          return;
-        }
-
-        const createTime = parseTimeString(session.createTime);
-        const updateTime = session.updateTime ? parseTimeString(session.updateTime) : createTime;
-
-        // 辅助函数：合并分镜，确保包含图片的分镜不被覆盖
-        const mergeShots = (serverShots: Shot[], localShots: Shot[]): Shot[] => {
-          if (!serverShots || serverShots.length === 0) return localShots || [];
-          if (!localShots || localShots.length === 0) return serverShots;
-          
-          // 如果分镜数量不一致，优先使用服务端（除非服务端为空）
-          if (serverShots.length !== localShots.length) return serverShots;
-          
-          // 数量一致时，逐个分镜合并，保留有图片的关键帧
-          return serverShots.map((ss, idx) => {
-            const ls = localShots[idx];
-            if (!ls) return ss;
-            
-            const mergedKeyframes = (ss.keyframes || []).map(skf => {
-              const lkf = (ls.keyframes || []).find(k => k.type === skf.type);
-              // 如果服务端没图片但本地有，保留本地图片
-              if (!skf.imageUrl && lkf?.imageUrl) {
-                return { ...skf, imageUrl: lkf.imageUrl, status: lkf.status || 'completed' };
-              }
-              return skf;
-            });
-            
-            return { ...ss, keyframes: mergedKeyframes };
-          });
-        };
-
-        const mergedShots = mergeShots(serverProjectData.shots || [], localProject?.shots || []);
-        const mergedBase: VideoGenProject = {
-          id: projectId,
-          sessionId: sessionId,
-          title: session.sessionTitle || serverProjectData.title || localProject?.title || '未命名项目',
-          createdAt: createTime,
-          lastModified: Math.max(updateTime, localProject?.lastModified || 0),
-          stage: serverProjectData.stage || localProject?.stage || 'script',
-          targetDuration: serverProjectData.targetDuration || localProject?.targetDuration || '60s',
-          language: serverProjectData.language || localProject?.language || '中文',
-          // 本地优先：避免服务端旧数据（如 script）覆盖用户已选的故事板模式
-          videoType: localProject?.videoType || serverProjectData.videoType,
-          storyboardAnalysis: localProject?.storyboardAnalysis || serverProjectData.storyboardAnalysis,
-          textModel: localProject?.textModel || serverProjectData.textModel || 'deepseek-chat',
-          imageModel: localProject?.imageModel || serverProjectData.imageModel || 'z-image-turbo',
-          imageStyle: serverProjectData.imageStyle || localProject?.imageStyle,
-          videoModel: localProject?.videoModel || serverProjectData.videoModel,
-          videoResolution: serverProjectData.videoResolution || localProject?.videoResolution,
-          videoRatio: serverProjectData.videoRatio || localProject?.videoRatio,
-          seed: serverProjectData.seed ?? localProject?.seed,
-          rawScript: serverProjectData.rawScript || localProject?.rawScript || '',
-          scriptData: serverProjectData.scriptData || localProject?.scriptData || null,
-          shots: mergedShots,
-          isParsingScript: false,
-        };
-        const mergedProject: VideoGenProject = {
-          ...mergedBase,
-          videoType: mergedBase.videoType || inferVideoType(mergedBase),
-        };
-
-        syncedSessionIds.add(sessionId);
-        syncedProjectIds.add(projectId);
-        
-        // 静默同步本地缓存
-        if (hasValidServerData) {
-           saveProjectToDB(mergedProject, true).catch(() => {});
-        }
-
-        projectList.push(mergedProject);
-      });
-
-      // 补充那些仅存在于本地（未同步到服务端）的项目
-      localProjects.forEach(lp => {
-        const lpSessionId = lp.sessionId ? String(lp.sessionId) : null;
-        if (!syncedProjectIds.has(lp.id) && !(lpSessionId && syncedSessionIds.has(lpSessionId))) {
-          projectList.push(lp);
-          syncedProjectIds.add(lp.id);
-        }
-      });
-
-      projectList.sort((a, b) => b.lastModified - a.lastModified);
-      return projectList;
-    };
-
-    try {
-      console.log('🌐 后台从服务端加载项目列表...');
-      const response = await chatApi.getSessionList(userId, 'mcpx-video-studio');
-      
-      if (response.code === 200 && (response.rows || response.data)) {
-        const sessions = response.rows || response.data || [];
-        const projectList = convertSessionsToProjects(sessions);
-        console.log('✅ 服务端数据同步完成，共', projectList.length, '个项目');
-        setProjects(projectList);
-        serverSyncCompleted = true; // 标记服务端同步完成
-      } else if (localProjects.length === 0) {
-        // 只有在没有本地缓存时才设置空数组
-        setProjects([]);
-        serverSyncCompleted = true;
-      } else {
-        // 有本地缓存但服务端返回异常，也标记同步完成（使用本地数据）
-        serverSyncCompleted = true;
-      }
-    } catch (error) {
-      console.error('❌ 服务端同步失败:', error);
-      // 如果没有本地缓存，才设置为空
-      if (localProjects.length === 0) {
-        setProjects([]);
-      }
-      // 有本地缓存时保持不变，不覆盖
-      // 同步失败也标记完成，允许用户继续操作
-      serverSyncCompleted = true;
-    } finally {
+      const localProjects = await getAllProjectsMetadata();
+      if (!isCurrent()) return;
+      setProjects(localProjects);
       setIsLoading(false);
-      setIsSyncing(false);
+    } catch (error) {
+      console.warn('读取本地项目失败:', error);
+    }
+
+    try {
+      const response = await chatApi.getSessionList(userId, 'mcpx-video-studio');
+      if (!isCurrent()) return;
+      const sessions = response.rows || response.data;
+      if (response.code !== 200 || !Array.isArray(sessions)) return;
+      const localProjects = await getAllProjectsMetadata().catch(() => []);
+      if (!isCurrent()) return;
+      const projectList = mergeVideoProjectSessions(sessions, localProjects);
+      await Promise.all(projectList.map(({ summaryOnly, ...project }) => {
+        if (summaryOnly) return;
+        return cacheProjectToDB(project).catch(error => console.warn('缓存项目失败:', error));
+      }));
+      if (isCurrent()) setProjects(projectList);
+    } catch (error) {
+      console.warn('云端项目列表同步失败，保留本地项目:', error);
+    } finally {
+      if (isCurrent()) {
+        setIsLoading(false);
+        setIsSyncing(false);
+      }
     }
   };
 
   useEffect(() => {
-    loadProjects();
+    void loadProjects();
+    return () => { loadVersionRef.current += 1; };
   }, []);
 
   const handleCreate = async () => {
@@ -412,6 +233,7 @@ const VideoGenDashboard: React.FC<Props> = ({ onOpenProject }) => {
               <span className="text-zinc-800 text-lg">/</span>
               <span className="text-zinc-600 text-sm font-mono tracking-widest uppercase">Projects Database</span>
             </h1>
+            {isSyncing && <p className="text-xs text-zinc-500">正在同步云端项目，本地记录已显示</p>}
           </div>
           <div className="flex gap-3">
             <button
@@ -455,7 +277,7 @@ const VideoGenDashboard: React.FC<Props> = ({ onOpenProject }) => {
             {projects.map((proj) => (
               <div
                 key={proj.id}
-                onClick={() => onOpenProject(proj)}
+                onClick={() => onOpenProject(proj, !proj.summaryOnly)}
                 className="group bg-[#0A0A0A] border border-zinc-800 hover:border-zinc-600 p-0 flex flex-col cursor-pointer transition-all relative overflow-hidden h-[240px]"
               >
                 {deleteConfirmId === proj.id && (

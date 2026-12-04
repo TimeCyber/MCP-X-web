@@ -126,3 +126,4 @@ export function resolveVideoType(project: Partial<VideoGenProject>): NonNullable
 
 // 导出阶段类型
 export type VideoGenStage = 'script' | 'assets' | 'director' | 'export';
+export type VideoProjectSaveStatus = 'saved' | 'saving' | 'unsaved' | 'local' | 'error';
